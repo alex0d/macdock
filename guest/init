@@ -1,0 +1,57 @@
+#!/bin/sh
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+root=/newroot
+bb=/bin/busybox
+
+power_down() {
+    "$bb" sync
+    "$bb" poweroff -f
+    while :; do "$bb" sleep 3600; done
+}
+
+fail() {
+    printf 'macdock guest boot failed: %s\n' "$*" >&2
+    power_down
+}
+
+"$bb" mkdir -p /proc /sys /dev "$root" /modloop
+"$bb" mount -t proc proc /proc || fail 'could not mount /proc'
+"$bb" mount -t sysfs sysfs /sys || fail 'could not mount /sys'
+"$bb" mount -t devtmpfs devtmpfs /dev || fail 'could not mount /dev'
+
+/sbin/modprobe virtio_mmio || fail 'could not load virtio_mmio'
+/sbin/modprobe virtio_blk || fail 'could not load virtio_blk'
+/sbin/modprobe loop || fail 'could not load loop'
+/sbin/modprobe squashfs || fail 'could not load squashfs'
+"$bb" mount -t squashfs -o ro,loop /macdock-modloop /modloop || fail 'could not mount the Alpine modules image'
+"$bb" mount -o bind /modloop/modules /lib/modules || fail 'could not find the Alpine modules'
+/sbin/modprobe ext4 || fail 'could not load ext4'
+
+attempts=0
+while [ ! -b /dev/vda ] && [ "$attempts" -lt 10 ]; do
+    "$bb" sleep 1
+    attempts=$((attempts + 1))
+done
+[ -b /dev/vda ] || fail 'could not find the virtual disk at /dev/vda'
+"$bb" mount -t ext4 /dev/vda "$root" || fail 'could not mount the root filesystem'
+
+for fs in dev proc sys; do
+    [ ! -L "$root/$fs" ] || fail "root filesystem has a symlink at /$fs"
+    "$bb" mkdir -p "$root/$fs" || fail "could not create /$fs in the root filesystem"
+    "$bb" mount -o bind "/$fs" "$root/$fs" || fail "could not mount /$fs in the root filesystem"
+done
+
+[ -c /dev/hvc0 ] || fail 'could not find the serial console at /dev/hvc0'
+export HOME=/root TERM=vt100
+"$bb" setsid -c "$bb" chroot "$root" /bin/sh -i </dev/hvc0 >/dev/hvc0 2>&1
+status=$?
+[ "$status" -eq 0 ] || printf 'macdock guest: shell exited with status %s\n' "$status" >&2
+
+kill -TERM -1 2>/dev/null || :
+"$bb" sync
+for fs in sys proc dev; do
+    "$bb" umount "$root/$fs" || :
+done
+"$bb" umount "$root" || :
+power_down
